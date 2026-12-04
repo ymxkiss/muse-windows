@@ -17,7 +17,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const nodeNet = require('node:net');
 const { spawn } = require('node:child_process');
-const { parseSubscriptionNodes } = require('./proxy-nodes');
+const { parseSubscriptionNodes, findUpdatedNode } = require('./proxy-nodes');
 const { makeMihomoConfig, proxyConfiguration } = require('./proxy-core-config');
 const { loadOrCreateEnvironment, applyEnvironment } = require('./browser-environment');
 const { loadOrCreateDefaultPage } = require('./default-page');
@@ -92,6 +92,9 @@ settings.rightClickDisabled = typeof settings.rightClickDisabled === 'boolean' ?
 let subscriptions = readJson(SUBSCRIPTIONS_FILE, []);
 if (!Array.isArray(subscriptions)) subscriptions = [];
 let persistedTabs = loadTabConfig(TABS_FILE, defaultPage.startUrl, settings.proxyNodeId || '');
+if (typeof settings.proxyNodeId !== 'string') {
+  settings.proxyNodeId = persistedTabs.tabs.find((tab) => tab.id === persistedTabs.activeTabId)?.proxyNodeId || '';
+}
 let tabs = [];
 let activeTabId = persistedTabs.activeTabId;
 let mainWindow = null;
@@ -271,6 +274,18 @@ async function applyProxyNode(node, targetTab = activeTab) {
   if (targetTab === activeTab) activeProxyCore = candidateCore;
   if (previousCore && previousCore !== candidateCore) stopProxyCore(previousCore);
 }
+function snapshotProxySelections() {
+  const nodes = collectProxyNodes();
+  const byTab = new Map();
+  for (const tab of tabs) {
+    const selected = nodes.find((node) => node.id === tab.proxyNodeId);
+    if (selected) byTab.set(tab.id, selected);
+  }
+  return {
+    byTab,
+    defaultNode: nodes.find((node) => node.id === settings.proxyNodeId) || null
+  };
+}
 function publicProxyNode(node) {
   return {
     id: node.id,
@@ -281,24 +296,52 @@ function publicProxyNode(node) {
     sourceName: node.sourceName
   };
 }
-async function reconcileProxySelection(updatedSubscriptionId = '') {
+async function reconcileProxySelection(updatedSubscriptionId = '', previousSelections = null) {
   await proxyInitialization;
   const nodes = collectProxyNodes();
   let changed = false;
+  let settingsChanged = false;
   for (const tab of tabs) {
     if (!tab.proxyNodeId) continue;
-    const selected = nodes.find((node) => node.id === tab.proxyNodeId) || null;
+    const previousId = tab.proxyNodeId;
+    const previousNode = previousSelections?.byTab?.get(tab.id) || null;
+    let selected = nodes.find((node) => node.id === previousId) || null;
+    if (!selected && updatedSubscriptionId) {
+      selected = findUpdatedNode(previousNode, nodes, updatedSubscriptionId);
+    }
     if (!selected) {
       await applyProxyNode(null, tab);
       tab.proxyNodeId = '';
       changed = true;
+      if (settings.proxyNodeId === previousId) {
+        settings.proxyNodeId = '';
+        settingsChanged = true;
+      }
       if (!tab.view.webContents.isDestroyed()) tab.view.webContents.reload();
-    } else if (updatedSubscriptionId && selected.sourceId === String(updatedSubscriptionId)) {
-      await applyProxyNode(selected, tab);
-      if (!tab.view.webContents.isDestroyed()) tab.view.webContents.reload();
+    } else {
+      if (selected.id !== previousId) {
+        tab.proxyNodeId = selected.id;
+        changed = true;
+        if (settings.proxyNodeId === previousId) {
+          settings.proxyNodeId = selected.id;
+          settingsChanged = true;
+        }
+      }
+      if (updatedSubscriptionId && selected.sourceId === String(updatedSubscriptionId)) {
+        await applyProxyNode(selected, tab);
+        if (!tab.view.webContents.isDestroyed()) tab.view.webContents.reload();
+      }
     }
   }
+  if (settings.proxyNodeId && !nodes.some((node) => node.id === settings.proxyNodeId)) {
+    const replacement = updatedSubscriptionId
+      ? findUpdatedNode(previousSelections?.defaultNode, nodes, updatedSubscriptionId)
+      : null;
+    settings.proxyNodeId = replacement?.id || '';
+    settingsChanged = true;
+  }
   if (changed) persistTabs();
+  if (settingsChanged) persistSettings();
   if (activeTab) emitBrowserState({ proxyNodeId: activeTab.proxyNodeId || '' });
 }
 async function getAppState() {
@@ -539,12 +582,20 @@ ipcMain.handle('tabs:add', async (event, nameValue) => {
   const requestedName = String(nameValue || '').trim().slice(0, MAX_NAME_LENGTH);
   const name = requestedName || nextTabName(tabs);
   const id = crypto.randomUUID();
-  const tab = createBrowserTab({ id, name, url: defaultPage.startUrl, proxyNodeId: '', partitionKey: id });
+  const tab = createBrowserTab({ id, name, url: defaultPage.startUrl, proxyNodeId: settings.proxyNodeId || '', partitionKey: id });
   tabs.push(tab);
   mainWindow.contentView.addChildView(tab.view);
   try {
     await applyEnvironment(tab.view.webContents, tab.session, browserEnvironment, settings.userAgent, process.versions.chrome);
-    await applyProxyNode(null, tab);
+    const initialNode = tab.proxyNodeId ? proxyNodeById(tab.proxyNodeId) : null;
+    if (tab.proxyNodeId && !initialNode) {
+      tab.proxyNodeId = '';
+      if (settings.proxyNodeId) {
+        settings.proxyNodeId = '';
+        persistSettings();
+      }
+    }
+    await applyProxyNode(initialNode, tab);
     tab.view.webContents.loadURL(tab.url).catch(() => {});
     activateTab(tab.id);
     return { tabs: tabs.map(publicTab), activeTabId };
@@ -645,6 +696,8 @@ ipcMain.handle('browser:set-proxy', async (event, nodeIdValue) => {
   if (nodeId && !node) throw new Error('找不到该节点；请先更新订阅列表。');
   await applyProxyNode(node, activeTab);
   activeTab.proxyNodeId = node?.id || '';
+  settings.proxyNodeId = activeTab.proxyNodeId;
+  persistSettings();
   persistTabs();
   if (museView && !museView.webContents.isDestroyed()) museView.webContents.reload();
   emitBrowserState({ loading: true });
@@ -745,8 +798,10 @@ ipcMain.handle('subscription:update', async (event, idValue) => {
   const index = subscriptions.findIndex((entry) => entry.id === id);
   if (index < 0) throw new Error('找不到该订阅。');
   const item = subscriptions[index];
+  let previousSelections = null;
   try {
     const data = await fetchSubscription(validWebUrl(item.url));
+    previousSelections = snapshotProxySelections();
     const fileName = `${id}.txt`;
     const destination = path.join(SUBSCRIPTIONS_DIR, fileName);
     const temp = `${destination}.${process.pid}.tmp`;
@@ -760,7 +815,7 @@ ipcMain.handle('subscription:update', async (event, idValue) => {
       lastError: null
     };
     persistSubscriptions();
-    await reconcileProxySelection(id);
+    await reconcileProxySelection(id, previousSelections);
     return { subscriptions, updated: subscriptions[index] };
   } catch (error) {
     const reason = error?.message === 'TOO_LARGE'

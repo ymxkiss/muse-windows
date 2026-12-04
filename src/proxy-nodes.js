@@ -80,4 +80,19 @@ function parseSubscriptionNodes(subscription, rawContent) {
   return parseUriLines(text, subscription);
 }
 
-module.exports = { parseSubscriptionNodes };
+function findUpdatedNode(previousNode, nodes, updatedSubscriptionId) {
+  if (!previousNode || String(previousNode.sourceId) !== String(updatedSubscriptionId)) return null;
+  const candidates = (Array.isArray(nodes) ? nodes : []).filter(
+    (node) => String(node.sourceId) === String(updatedSubscriptionId)
+  );
+  const sameNameAndType = candidates.filter(
+    (node) => node.name === previousNode.name && node.type === previousNode.type
+  );
+  return sameNameAndType.find(
+    (node) => node.server === previousNode.server && Number(node.port) === Number(previousNode.port)
+  ) || candidates.find(
+    (node) => node.type === previousNode.type && node.server === previousNode.server && Number(node.port) === Number(previousNode.port)
+  ) || sameNameAndType[0] || null;
+}
+
+module.exports = { parseSubscriptionNodes, findUpdatedNode };
